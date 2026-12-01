@@ -1,6 +1,8 @@
 """Tests for vacuum websocket API."""
 
 from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pytest_homeassistant.common import (
@@ -19,6 +21,7 @@ from homeassistant.components.vacuum import (
     VacuumActivity,
     VacuumEntityFeature,
 )
+from homeassistant.components.vacuum.const import DATA_COMPONENT
 from homeassistant.components.websocket_api import ERR_NOT_FOUND, ERR_NOT_SUPPORTED
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
@@ -120,3 +123,57 @@ async def test_get_segments_not_supported(
     msg = await client.receive_json()
     assert not msg["success"]
     assert msg["error"]["code"] == ERR_NOT_SUPPORTED
+
+
+async def test_set_room_settings_validates_revision_and_mapping(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject stale revisions and room mappings before calling the integration."""
+    assert await async_setup_component(hass, DOMAIN, {})
+    profile = {
+        "name": "Kitchen",
+        "revision": "current",
+        "settings": {
+            "passes": {"value": 1, "writable": True, "minimum": 1, "maximum": 3}
+        },
+    }
+    updated = {
+        **profile,
+        "revision": "updated",
+        "settings": {"passes": {**profile["settings"]["passes"], "value": 2}},
+    }
+    entity = SimpleNamespace(
+        available=True,
+        supported_features=VacuumEntityFeature.ROOM_SETTINGS,
+        registry_entry=SimpleNamespace(
+            options={DOMAIN: {"area_mapping": {"kitchen": ["1"]}}}
+        ),
+        async_get_room_settings=AsyncMock(return_value={"1": profile}),
+        async_set_room_settings=AsyncMock(return_value=updated),
+    )
+    monkeypatch.setattr(hass.data[DATA_COMPONENT], "get_entity", lambda _: entity)
+    client = await hass_ws_client(hass)
+    request = {
+        "type": "vacuum/set_room_settings",
+        "entity_id": "vacuum.testing",
+        "scope": "saved",
+        "segment_id": "1",
+        "area_id": "kitchen",
+        "revision": "current",
+        "settings": {"passes": 2},
+    }
+    for change, error in (
+        ({"revision": "stale"}, "conflict"),
+        ({"area_id": "living_room"}, "conflict"),
+        ({"settings": {"passes": 4}}, "invalid_format"),
+    ):
+        await client.send_json_auto_id(request | change)
+        assert (await client.receive_json())["error"]["code"] == error
+    entity.async_set_room_settings.assert_not_awaited()
+    await client.send_json_auto_id(request)
+    assert (await client.receive_json())["result"] == updated
+    entity.async_set_room_settings.assert_awaited_once_with(
+        "saved", "1", "kitchen", "current", {"passes": 2}
+    )
