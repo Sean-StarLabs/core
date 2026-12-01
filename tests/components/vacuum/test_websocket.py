@@ -1,6 +1,9 @@
 """Tests for vacuum websocket API."""
 
+import asyncio
 from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pytest_homeassistant.common import (
@@ -19,8 +22,10 @@ from homeassistant.components.vacuum import (
     VacuumActivity,
     VacuumEntityFeature,
 )
+from homeassistant.components.vacuum.const import DATA_COMPONENT
 from homeassistant.components.websocket_api import ERR_NOT_FOUND, ERR_NOT_SUPPORTED
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar, entity_registry as er
 from homeassistant.setup import async_setup_component
 
 from . import (
@@ -120,3 +125,84 @@ async def test_get_segments_not_supported(
     msg = await client.receive_json()
     assert not msg["success"]
     assert msg["error"]["code"] == ERR_NOT_SUPPORTED
+
+
+async def test_set_room_settings_validates_revision_and_mapping(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject stale revisions and room mappings before calling the integration."""
+    assert await async_setup_component(hass, DOMAIN, {})
+    profile = {
+        "name": "Kitchen",
+        "revision": "current",
+        "settings": {
+            "passes": {"value": 1, "writable": True, "minimum": 1, "maximum": 3}
+        },
+    }
+    updated = {
+        **profile,
+        "revision": "updated",
+        "settings": {"passes": {**profile["settings"]["passes"], "value": 2}},
+    }
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(DOMAIN, "test", "testing")
+    area_registry = ar.async_get(hass)
+    area = area_registry.async_create("Kitchen")
+    mapping = {area.id: ["1"]}
+    registry.async_update_entity_options(
+        entry.entity_id, DOMAIN, {"area_mapping": mapping}
+    )
+
+    room_settings_lock = asyncio.Lock()
+
+    async def request_call(operation):
+        assert room_settings_lock.locked()
+        return await operation
+
+    entity = SimpleNamespace(
+        available=True,
+        supported_features=VacuumEntityFeature.ROOM_SETTINGS,
+        registry_entry=entry,
+        room_settings_lock=room_settings_lock,
+        async_request_call=AsyncMock(side_effect=request_call),
+        async_get_room_settings=AsyncMock(return_value={"1": profile}),
+        async_set_room_settings=AsyncMock(return_value=updated),
+    )
+    monkeypatch.setattr(hass.data[DATA_COMPONENT], "get_entity", lambda _: entity)
+    client = await hass_ws_client(hass)
+    request = {
+        "type": "vacuum/set_room_settings",
+        "entity_id": entry.entity_id,
+        "registry_entry_id": entry.id,
+        "segment_id": "1",
+        "area_id": area.id,
+        "revision": "current",
+        "settings": {"passes": 2},
+    }
+    for change, error in (
+        ({"revision": "stale"}, "home_assistant_error"),
+        ({"registry_entry_id": "previous-vacuum"}, "home_assistant_error"),
+        ({"area_id": "living_room"}, "home_assistant_error"),
+        ({"settings": {"passes": 4}}, "invalid_format"),
+    ):
+        await client.send_json_auto_id(request | change)
+        assert (await client.receive_json())["error"]["code"] == error
+    await client.send_json_auto_id(
+        {
+            "type": "vacuum/get_room_settings",
+            "entity_id": entry.entity_id,
+            "registry_entry_id": entry.id,
+        }
+    )
+    assert (await client.receive_json())["result"] == {"1": profile}
+    entity.async_set_room_settings.assert_not_awaited()
+    await client.send_json_auto_id(request)
+    assert (await client.receive_json())["result"] == updated
+    entity.async_set_room_settings.assert_awaited_once_with(
+        "1", area.id, "current", {"passes": 2}
+    )
+    area_registry.async_delete(area.id)
+    await client.send_json_auto_id(request)
+    assert (await client.receive_json())["error"]["code"] == "home_assistant_error"
