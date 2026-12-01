@@ -19,6 +19,7 @@ from .const import (
     VacuumEntityFeature,
     VacuumEntityStateAttribute,
 )
+from .room_settings import RoomSettings, RoomSettingScope, RoomSettingValue
 
 
 class StateVacuumEntityDescription(EntityDescription, frozen_or_thawed=True):
@@ -152,6 +153,34 @@ class StateVacuumEntity(
         """
         raise NotImplementedError
 
+    async def async_get_room_settings(
+        self, scope: RoomSettingScope
+    ) -> dict[str, RoomSettings]:
+        """Return profiles indexed by segment ID.
+
+        Return an empty dict for an unsupported scope.
+
+        Entities advertising ROOM_SETTINGS must implement async_get_segments.
+        A profile's revision must change whenever its editable state changes.
+        """
+        return {}
+
+    async def async_set_room_settings(
+        self,
+        scope: RoomSettingScope,
+        segment_id: str,
+        area_id: str,
+        revision: str,
+        settings: dict[str, RoomSettingValue],
+    ) -> RoomSettings:
+        """Apply settings if the revision still matches, or raise an error.
+
+        Implementations must validate the mapping, revision and availability
+        in the same operation as the write. Return the confirmed profile or
+        raise HomeAssistantError if the write cannot be confirmed.
+        """
+        raise NotImplementedError
+
     @final
     @property
     def last_seen_segments(self) -> list[Segment] | None:
@@ -247,7 +276,8 @@ class StateVacuumEntity(
         options: Mapping[str, Any] = self.registry_entry.options.get(DOMAIN, {})
 
         if self._segments_changed_last_seen is not None and (
-            VacuumEntityFeature.CLEAN_AREA not in self.supported_features
+            not self.supported_features
+            & (VacuumEntityFeature.CLEAN_AREA | VacuumEntityFeature.ROOM_SETTINGS)
             or options.get("last_seen_segments") != self._segments_changed_last_seen
         ):
             self.async_delete_segments_issue()
